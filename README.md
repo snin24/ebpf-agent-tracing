@@ -1,5 +1,7 @@
 # ebpf-agent-tracing (`agent-fstrace`)
 
+> **东南大学《Linux 内核技术》课程项目**
+
 一个基于 **eBPF (Syscall Tracepoints)** 与 **Go (`cilium/ebpf`)** 开发的轻量级文件系统追踪工具，专门用于无侵入地追踪 AI Agent（如 `claude`、`codex`、`agy`、`dsh` 等）对工作区文件和目录所作的全部修改，并按时间戳顺序清晰展示与按需导出 JSON 报告。
 
 ---
