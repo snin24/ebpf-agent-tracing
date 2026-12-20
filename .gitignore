@@ -1,0 +1,15 @@
+# 编译产物
+bin/
+bpf/*.o
+internal/tracer/fstrace_bpf*.go
+internal/tracer/fstrace_bpf*.o
+
+# 运行导出的默认报告文件
+agent-fstrace-*.json
+report.json
+
+# 编辑器与系统临时文件
+*.swp
+*.swo
+*~
+.DS_Store

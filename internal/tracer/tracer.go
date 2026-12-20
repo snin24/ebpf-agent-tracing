@@ -1,0 +1,456 @@
+package tracer
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
+	"github.com/cilium/ebpf/rlimit"
+
+	"agent-fstrace/internal/model"
+)
+
+const maxPathLen = 256
+
+// rawFSEvent 对应 bpf/common.h 中的 struct fs_event（按小端序严格对齐）。
+type rawFSEvent struct {
+	TimestampNs uint64
+	PID         uint32
+	EventType   uint32
+	DirFD       int32
+	NewDirFD    int32
+	Flags       uint32
+	Ret         int32
+	Path        [maxPathLen]byte
+	NewPath     [maxPathLen]byte
+}
+
+// filterConfig 对应 bpf/common.h 中的 struct filter_config。
+type filterConfig struct {
+	FilterByPID uint32
+	Reserved    uint32
+}
+
+// RawEvent 是解码后传给上层处理的事件。
+type RawEvent struct {
+	TimestampNs uint64
+	PID         uint32
+	Type        model.EventType
+	DirFD       int32
+	NewDirFD    int32
+	Flags       uint32
+	Path        string
+	NewPath     string
+}
+
+type Config struct {
+	TargetPID       uint32 // >0 时追踪指定 PID 及其后代
+	EnablePIDFilter bool   // 为 true 时开启按 PID 过滤（适用于包装启动模式，先启动追踪再 AddPID）
+}
+
+type Tracer struct {
+	objs   fstraceObjects
+	links  []link.Link
+	reader *ringbuf.Reader
+}
+
+// Start 加载 eBPF 程序、初始化过滤 Map 并挂载所有 Tracepoints。
+func Start(cfg Config) (*Tracer, error) {
+	if err := rlimit.RemoveMemlock(); err != nil {
+		return nil, fmt.Errorf("remove memlock rlimit: %w", err)
+	}
+
+	enableFilter := cfg.EnablePIDFilter || cfg.TargetPID > 0
+
+	t := &Tracer{}
+	if err := loadFstraceObjects(&t.objs, nil); err != nil {
+		return nil, fmt.Errorf("load eBPF objects: %w", err)
+	}
+
+	if err := t.configureFilter(cfg.TargetPID, enableFilter); err != nil {
+		t.Close()
+		return nil, err
+	}
+
+	if err := t.attachTracepoints(enableFilter); err != nil {
+		t.Close()
+		return nil, err
+	}
+
+	rd, err := ringbuf.NewReader(t.objs.Events)
+	if err != nil {
+		t.Close()
+		return nil, fmt.Errorf("open ringbuf reader: %w", err)
+	}
+	t.reader = rd
+
+	return t, nil
+}
+
+// AddPID 将目标 Agent 进程（及其当前子进程）加入内核追踪集合。
+func (t *Tracer) AddPID(pid uint32) error {
+	if pid == 0 {
+		return nil
+	}
+	pids := collectProcessTree(pid)
+	var val uint8 = 1
+	for _, p := range pids {
+		if err := t.objs.TrackedPids.Put(p, val); err != nil {
+			return fmt.Errorf("add pid %d to tracked_pids: %w", p, err)
+		}
+	}
+	return nil
+}
+
+func (t *Tracer) configureFilter(targetPID uint32, enableFilter bool) error {
+	var key uint32 = 0
+	var cfg filterConfig
+	if enableFilter {
+		cfg.FilterByPID = 1
+	}
+	if err := t.objs.ConfigMap.Put(key, cfg); err != nil {
+		return fmt.Errorf("update config_map: %w", err)
+	}
+
+	if targetPID > 0 {
+		if err := t.AddPID(targetPID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *Tracer) attachTracepoints(enableProcTree bool) error {
+	type tpSpec struct {
+		group    string
+		name     string
+		prog     *ebpf.Program
+		optional bool
+	}
+
+	specs := []tpSpec{
+		// 文件创建/修改
+		{"syscalls", "sys_enter_openat", t.objs.TpEnterOpenat, false},
+		{"syscalls", "sys_exit_openat", t.objs.TpExitOpenat, false},
+		{"syscalls", "sys_enter_openat2", t.objs.TpEnterOpenat2, true},
+		{"syscalls", "sys_exit_openat2", t.objs.TpExitOpenat2, true},
+		// 目录创建
+		{"syscalls", "sys_enter_mkdir", t.objs.TpEnterMkdir, true},
+		{"syscalls", "sys_exit_mkdir", t.objs.TpExitMkdir, true},
+		{"syscalls", "sys_enter_mkdirat", t.objs.TpEnterMkdirat, false},
+		{"syscalls", "sys_exit_mkdirat", t.objs.TpExitMkdirat, false},
+		// 删除文件/目录
+		{"syscalls", "sys_enter_unlink", t.objs.TpEnterUnlink, true},
+		{"syscalls", "sys_exit_unlink", t.objs.TpExitUnlink, true},
+		{"syscalls", "sys_enter_rmdir", t.objs.TpEnterRmdir, true},
+		{"syscalls", "sys_exit_rmdir", t.objs.TpExitRmdir, true},
+		{"syscalls", "sys_enter_unlinkat", t.objs.TpEnterUnlinkat, false},
+		{"syscalls", "sys_exit_unlinkat", t.objs.TpExitUnlinkat, false},
+		// 重命名/移动
+		{"syscalls", "sys_enter_rename", t.objs.TpEnterRename, true},
+		{"syscalls", "sys_exit_rename", t.objs.TpExitRename, true},
+		{"syscalls", "sys_enter_renameat", t.objs.TpEnterRenameat, true},
+		{"syscalls", "sys_exit_renameat", t.objs.TpExitRenameat, true},
+		{"syscalls", "sys_enter_renameat2", t.objs.TpEnterRenameat2, false},
+		{"syscalls", "sys_exit_renameat2", t.objs.TpExitRenameat2, false},
+	}
+
+	if enableProcTree {
+		specs = append(specs,
+			tpSpec{"sched", "sched_process_fork", t.objs.TpSchedProcessFork, true},
+			tpSpec{"sched", "sched_process_exit", t.objs.TpSchedProcessExit, true},
+		)
+	}
+
+	for _, s := range specs {
+		l, err := link.Tracepoint(s.group, s.name, s.prog, nil)
+		if err != nil {
+			if s.optional {
+				continue
+			}
+			return fmt.Errorf("attach tracepoint %s/%s: %w", s.group, s.name, err)
+		}
+		t.links = append(t.links, l)
+	}
+	return nil
+}
+
+// Run 持续从 RingBuffer 消费事件，直到 ctx 被取消或 RingBuffer 关闭。
+func (t *Tracer) Run(ctx context.Context, handler func(RawEvent)) error {
+	go func() {
+		<-ctx.Done()
+		if t.reader != nil {
+			_ = t.reader.Close()
+		}
+	}()
+
+	for {
+		rec, err := t.reader.Read()
+		if err != nil {
+			if errors.Is(err, ringbuf.ErrClosed) || ctx.Err() != nil {
+				return nil
+			}
+			return fmt.Errorf("read ringbuf: %w", err)
+		}
+
+		var raw rawFSEvent
+		if err := binary.Read(bytes.NewReader(rec.RawSample), binary.LittleEndian, &raw); err != nil {
+			continue
+		}
+
+		evType := mapEventType(raw.EventType)
+		if evType == "" {
+			continue
+		}
+
+		handler(RawEvent{
+			TimestampNs: raw.TimestampNs,
+			PID:         raw.PID,
+			Type:        evType,
+			DirFD:       raw.DirFD,
+			NewDirFD:    raw.NewDirFD,
+			Flags:       raw.Flags,
+			Path:        cString(raw.Path[:]),
+			NewPath:     cString(raw.NewPath[:]),
+		})
+	}
+}
+
+func (t *Tracer) Close() {
+	if t.reader != nil {
+		_ = t.reader.Close()
+	}
+	for _, l := range t.links {
+		_ = l.Close()
+	}
+	_ = t.objs.Close()
+}
+
+func mapEventType(code uint32) model.EventType {
+	switch code {
+	case 1:
+		return model.EventFileCreate
+	case 2:
+		return model.EventFileModify
+	case 3:
+		return model.EventFileDelete
+	case 4:
+		return model.EventDirCreate
+	case 5:
+		return model.EventDirDelete
+	case 6:
+		return model.EventRename
+	default:
+		return ""
+	}
+}
+
+func cString(b []byte) string {
+	if idx := bytes.IndexByte(b, 0); idx >= 0 {
+		return string(b[:idx])
+	}
+	return string(b)
+}
+
+// collectProcessTree 扫描 /proc，返回 rootPID 及其所有当前存活的后代进程 PID。
+func collectProcessTree(rootPID uint32) []uint32 {
+	children := make(map[uint32][]uint32)
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return []uint32{rootPID}
+	}
+
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid64, err := strconv.ParseUint(e.Name(), 10, 32)
+		if err != nil {
+			continue
+		}
+		ppid, ok := readPPID(uint32(pid64))
+		if ok {
+			children[ppid] = append(children[ppid], uint32(pid64))
+		}
+	}
+
+	result := []uint32{rootPID}
+	queue := []uint32{rootPID}
+	seen := map[uint32]bool{rootPID: true}
+
+	for len(queue) > 0 {
+		curr := queue[0]
+		queue = queue[1:]
+		for _, child := range children[curr] {
+			if !seen[child] {
+				seen[child] = true
+				result = append(result, child)
+				queue = append(queue, child)
+			}
+		}
+	}
+	return result
+}
+
+// WatchAgentByName 立即查找并持续发现指定名称的 Agent 进程，自动加入内核追踪。
+// 返回首次扫描时是否已找到运行中的 Agent。
+func (t *Tracer) WatchAgentByName(ctx context.Context, agentName string) bool {
+	seen := make(map[uint32]bool)
+	scan := func() int {
+		roots := FindPIDsByAgentName(agentName)
+		added := 0
+		var val uint8 = 1
+		for _, root := range roots {
+			for _, pid := range collectProcessTree(root) {
+				if seen[pid] {
+					continue
+				}
+				if err := t.objs.TrackedPids.Put(pid, val); err == nil {
+					seen[pid] = true
+					added++
+				}
+			}
+		}
+		return added
+	}
+
+	foundInitially := scan() > 0
+
+	go func() {
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				scan()
+			}
+		}
+	}()
+
+	return foundInitially
+}
+
+// FindPIDsByAgentName 按 Agent 名称（如 claude、codex、agy、dsh）匹配运行中的进程。
+// 自动排除当前追踪器自身及其父进程（如 sudo）。
+func FindPIDsByAgentName(agentName string) []uint32 {
+	target := strings.ToLower(strings.TrimSpace(agentName))
+	if target == "" {
+		return nil
+	}
+
+	selfPID := uint32(os.Getpid())
+	parentPID := uint32(os.Getppid())
+
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil
+	}
+
+	var matched []uint32
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid64, err := strconv.ParseUint(e.Name(), 10, 32)
+		if err != nil {
+			continue
+		}
+		pid := uint32(pid64)
+		if pid == selfPID || pid == parentPID {
+			continue
+		}
+		if processMatchesAgent(pid, target) {
+			matched = append(matched, pid)
+		}
+	}
+	return matched
+}
+
+func processMatchesAgent(pid uint32, targetLower string) bool {
+	// 1. 检查 /proc/<pid>/comm
+	if commBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
+		comm := strings.ToLower(strings.TrimSpace(string(commBytes)))
+		if comm == targetLower {
+			return true
+		}
+	}
+
+	// 2. 检查 /proc/<pid>/cmdline（兼容 node/python/bun 等脚本启动的 Agent）
+	cmdlineBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
+	if err != nil || len(cmdlineBytes) == 0 {
+		return false
+	}
+
+	rawArgs := bytes.Split(cmdlineBytes, []byte{0})
+	var args []string
+	for _, a := range rawArgs {
+		if len(a) > 0 {
+			args = append(args, string(a))
+		}
+	}
+	if len(args) == 0 {
+		return false
+	}
+
+	arg0Base := strings.ToLower(filepath.Base(args[0]))
+	if arg0Base == targetLower {
+		return true
+	}
+
+	// 如果 argv[0] 是常见脚本解释器，进一步检查首个非 flag 参数的 basename（如 node .../codex）
+	if isRuntimeInterpreter(arg0Base) {
+		for _, a := range args[1:] {
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			base := strings.ToLower(filepath.Base(a))
+			baseNoExt := strings.TrimSuffix(base, filepath.Ext(base))
+			if base == targetLower || baseNoExt == targetLower {
+				return true
+			}
+			break
+		}
+	}
+
+	return false
+}
+
+func isRuntimeInterpreter(name string) bool {
+	switch name {
+	case "node", "nodejs", "bun", "deno", "python", "python3", "ruby", "perl", "sh", "bash", "zsh":
+		return true
+	}
+	return strings.HasPrefix(name, "python3.")
+}
+
+func readPPID(pid uint32) (uint32, bool) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "PPid:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				ppid64, err := strconv.ParseUint(fields[1], 10, 32)
+				if err == nil {
+					return uint32(ppid64), true
+				}
+			}
+			break
+		}
+	}
+	return 0, false
+}
