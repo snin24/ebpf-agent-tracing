@@ -90,18 +90,37 @@ make all
 
 ### 1. 按 Agent 名称追踪（推荐）
 
-支持追踪**已在运行**或**稍后启动**的 Agent，按 `Ctrl+C` 停止并输出完整变更记录：
+支持追踪**已在运行**或**稍后启动**的 Agent（支持逗号分隔同时追踪多个），按 `Ctrl+C` 停止并输出完整变更记录与修改行数统计：
 
 ```bash
 # 追踪 claude 对指定工作区的修改（默认不保存 JSON）
 sudo ./bin/agent-fstrace --agent claude --root /path/to/workspace
 
-# 追踪 codex，并在退出时自动保存 JSON 报告（文件名如 agent-fstrace-20261220-154500.json）
-sudo ./bin/agent-fstrace --agent codex --root /path/to/workspace --save-json
+# 同时追踪多个 Agent，并在退出时自动保存 JSON 报告
+sudo ./bin/agent-fstrace --agent codex,claude --root /path/to/workspace --save-json
 
 # 追踪 agy，并指定 JSON 保存路径
 sudo ./bin/agent-fstrace --agent agy --root /path/to/workspace --save-json -o report.json
 ```
+
+#### 内置支持的主流 Agent 列表
+
+工具内置了常见 AI Coding Agent 的进程名、别名及运行时路径特征（兼容原生二进制、版本号命名二进制、以及 `node`/`python`/`bun` 等脚本启动方式）；未在表中的自定义 Agent 也可直接传入进程名进行通用匹配：
+
+| Agent | `--agent` 可用名称 / 别名 | 常见 Linux 进程 / 路径特征 |
+| :--- | :--- | :--- |
+| **Claude Code** | `claude`, `claude-code` | `~/.local/share/claude/versions/<ver>` 或 `node .../claude` |
+| **OpenAI Codex CLI** | `codex`, `openai-codex` | `~/.codex/.../bin/codex` (`musl` 静态二进制) 或 `node .../@openai/codex` |
+| **Antigravity CLI** | `agy`, `antigravity` | `agy` / `antigravity` |
+| **DeepSeek CLI** | `dsh`, `deepseek` | `node .../@deepseek-ai/dsh/lib/bin.js` |
+| **Kimi Code CLI** | `kimi`, `kimi-code` | `~/.kimi-code/bin/kimi` |
+| **Gemini CLI** | `gemini`, `gemini-cli` | `node .../@google/gemini-cli/bin/gemini.js` |
+| **Aider** | `aider` | `python3 .../aider` |
+| **OpenCode** | `opencode`, `open-code` | `opencode` 或 `node .../@opencode/cli` |
+| **Cursor Agent** | `cursor`, `cursor-agent` | `~/.cursor/bin/agent` / `cursor-agent` |
+| **Qwen Code** | `qwen`, `qwen-code` | `node .../@qwen-code/qwen-code/...` |
+| **Goose** | `goose`, `block-goose` | `goose` / `block-goose-cli` |
+| **Cline / Amp / Augment / Copilot** | `cline`, `amp`, `auggie`/`augment`, `copilot` | 原生二进制或对应 npm/Node 包路径 |
 
 ### 2. 直接启动并追踪 Agent（包装模式）
 

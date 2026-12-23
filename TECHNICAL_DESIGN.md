@@ -113,9 +113,10 @@ struct fs_event {
 
 ### 3.4 系统调用拦截与早期剪枝
 
-内核层覆盖 10 组系统调用（20 个 Tracepoints）：
+内核层覆盖 12 组文件系统调用（24 个 Tracepoints）及 4 组进程派生系统调用：
 
-- **创建 / 修改**：`openat`、`openat2`
+- **创建 / 修改**：`open`、`creat`、`openat`、`openat2`
+  - 同时挂载 `open`/`creat` 与 `openat`/`openat2`，兼容 `musl` 静态链接二进制（如 Codex standalone）在 x86_64 上直接调用 `SYS_open` 而非 `SYS_openat` 的场景。
   - 在 `sys_enter` 阶段执行早期剪枝：若 `!(flags & (O_CREAT | O_TRUNC | O_WRONLY | O_RDWR))` 直接返回 `0`，避免大量只读打开（动态库加载、配置文件读取等）进入 Map 写入与 RingBuffer。
   - `openat2` 的 `args[2]` 为用户态 `struct open_how *`，通过 `bpf_probe_read_user` 读取首字段 `__u64 flags`。
   - 含 `O_CREAT` 标记为 `EVT_FILE_CREATE`，其余写模式标记为 `EVT_FILE_MODIFY`（最终语义由用户态结合快照二次修正）。
@@ -124,11 +125,10 @@ struct fs_event {
 - **重命名 / 移动**：`rename`、`renameat`、`renameat2` -> `EVT_RENAME`（同时读取 `old_path`、`new_path` 与对应 `dirfd`）。
 - **返回值过滤**：在 `handle_sys_exit` 中仅当 `ret >= 0` 时提交 RingBuffer，随后无条件从 `inflight_ops` 删除条目防止 Map 泄漏。
 
-### 3.5 进程生命周期与降级处理
+### 3.5 进程树追踪与受限内核绕过机制
 
-- **`sched_process_fork`**：使用 `bpf_get_current_pid_tgid() >> 32` 获取父进程 `tgid`（避免多线程进程中 `ctx->parent_pid` 为子线程 TID 导致查表失配），若命中 `tracked_pids` 则将 `ctx->child_pid` 写入集合。
-- **`sched_process_exit`**：仅当主线程退出（`tgid == tid`）时从 `tracked_pids` 删除 `tgid`，防止多线程进程内工作线程退出导致整个进程被移出追踪；同时清理残留的 `inflight_ops[pid_tgid]`。
-- **可选挂载与静默降级**：实机环境中部分内核安全策略会对 `sched/sched_process_fork` 的 `BPF_LINK_CREATE (BPF_LINK_TYPE_PERF_EVENT)` 返回 `EACCES`。因此 `tracer.go` 将 `sched/*` 以及部分旧/新 syscall 变体（如 `openat2`、`mkdir`、`unlink`、`rmdir`、`rename`、`renameat`）标记为 `optional`，挂载失败时静默跳过，由用户态高频同步兜底。
+- **`syscalls/sys_exit_clone` / `clone3` / `fork` / `vfork`（核心机制）**：实机环境中部分内核策略会对 `sched/sched_process_fork` 的 `BPF_LINK_CREATE (BPF_LINK_TYPE_PERF_EVENT)` 返回 `EACCES`，但放行 `syscalls/*` Tracepoints。因此在父进程侧直接挂载 `sys_exit_clone*`/`fork`/`vfork`，在系统调用返回瞬间读取 `ctx->ret`（新子进程 PID > 0），若当前 `tgid` 在 `tracked_pids` 中则立刻写入 `child_pid`，微秒级零延迟捕获 0.5ms 级别的短命子进程（如 `sed`/`bash`/`apply_patch`）。
+- **`sched_process_fork` / `sched_process_exit`（可选增强）**：保留作为可选挂载项；`sched_process_exit` 仅在主线程退出（`tgid == tid`）时从 `tracked_pids` 删除 `tgid`，并清理残留的 `inflight_ops[pid_tgid]`。
 
 ---
 
@@ -136,11 +136,13 @@ struct fs_event {
 
 ### 4.1 进程发现与包装启动（`internal/tracer/tracer.go` & `cmd/agent-fstrace/main.go`）
 
-1. **按名称自动发现（`--agent <name>`）**：
-   - 遍历 `/proc/<pid>`，排除追踪器自身（`os.Getpid()`）与父进程（`os.Getppid()`，防止匹配 `sudo agent-fstrace --agent <name>`）。
-   - 依次比对 `/proc/<pid>/comm`、`/proc/<pid>/cmdline` 的 `argv[0]` basename；当 `argv[0]` 属于运行时解释器（`node`/`nodejs`/`bun`/`deno`/`python*`/`ruby`/`perl`/`sh`/`bash`/`zsh`）时，继续提取首个非 flag 参数的 basename（去扩展名）进行匹配，以准确识别脚本类 CLI Agent。
-   - 命中根进程后，通过 `/proc/<pid>/status` 中的 `PPid` 字段执行 BFS（`collectProcessTree`），将根进程及现有子孙进程批量写入 `tracked_pids`。
-   - 后台以 **100ms** 周期持续扫描，同时满足“先启追踪器后启 Agent”以及 `sched_process_fork` 降级场景下的子进程同步。
+1. **按名称自动发现与主流 Agent 特征库（`--agent <name[,name2...]>`，`internal/tracer/agents.go`）**：
+   - 支持逗号分隔多 Agent 同时追踪，并内置 15 类主流 CLI Agent 别名与路径特征（`claude`/`claude-code`、`codex`、`agy`/`antigravity`、`dsh`/`deepseek`、`kimi`/`kimi-code`、`gemini`/`gemini-cli`、`aider`、`opencode`、`cursor`/`cursor-agent`、`qwen`/`qwen-code`、`goose`、`cline`、`amp`、`auggie`/`augment`、`copilot`）。
+   - 遍历 `/proc/<pid>`，排除追踪器自身与父进程（`sudo`），联合比对三类特征：
+     1. `/proc/<pid>/comm`（前缀/精确匹配，兼容带平台后缀的二进制名）；
+     2. `/proc/<pid>/exe` 软链接真实路径各目录段（解决 `claude -> ~/.local/share/claude/versions/2.1.331`、`cursor -> ~/.cursor/bin/agent` 等可执行文件名非 Agent 本名的场景）；
+     3. `/proc/<pid>/cmdline` 的 `argv[0]` 及解释器（`node`/`python*`/`bun`/`deno` 等）首个脚本参数的路径段（解决 `node .../@deepseek-ai/dsh/lib/bin.js`、`node .../@google/gemini-cli/bin/gemini.js` 等脚本型 Agent）。
+   - 命中根进程后，通过 `/proc/<pid>/status` 中的 `PPid` 执行 BFS 将现有进程树写入 `tracked_pids`，后台以 100ms 周期持续发现新启动的 Agent 实例。
 2. **包装启动模式（`-- <cmd> [args...]`）与 cgroup v2 零竞态隔离**：
    - 优先通过 `internal/cgroup` 在 `/sys/fs/cgroup` 下创建临时 cgroup v2 目录并读取其 inode 号作为 `target_cgroup_id`，写入内核 `config_map` 开启 `filter_by_cgroup = 1`（无需挂载 `sched_process_fork/exit`）。
    - 通过 `syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd}` 走内核 `CLONE_INTO_CGROUP` 路径，在进程诞生瞬间即进入目标 cgroup，实现零竞态 100% 覆盖全部后代子进程；若内核不支持则回退为写入 `cgroup.procs` 或 PID 模式。

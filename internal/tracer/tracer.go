@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -145,7 +144,11 @@ func (t *Tracer) attachTracepoints(enableProcTree bool) error {
 	}
 
 	specs := []tpSpec{
-		// 文件创建/修改
+		// 文件创建/修改（兼容 musl/旧程序调用的 open/creat 与 glibc 的 openat/openat2）
+		{"syscalls", "sys_enter_open", t.objs.TpEnterOpen, true},
+		{"syscalls", "sys_exit_open", t.objs.TpExitOpen, true},
+		{"syscalls", "sys_enter_creat", t.objs.TpEnterCreat, true},
+		{"syscalls", "sys_exit_creat", t.objs.TpExitCreat, true},
 		{"syscalls", "sys_enter_openat", t.objs.TpEnterOpenat, false},
 		{"syscalls", "sys_exit_openat", t.objs.TpExitOpenat, false},
 		{"syscalls", "sys_enter_openat2", t.objs.TpEnterOpenat2, true},
@@ -173,6 +176,11 @@ func (t *Tracer) attachTracepoints(enableProcTree bool) error {
 
 	if enableProcTree {
 		specs = append(specs,
+			// 优先通过 syscalls/sys_exit_clone* 在内核态零延迟追踪所有子进程（绕过部分内核对 sched/* 的 EACCES 限制）
+			tpSpec{"syscalls", "sys_exit_clone", t.objs.TpExitClone, true},
+			tpSpec{"syscalls", "sys_exit_clone3", t.objs.TpExitClone3, true},
+			tpSpec{"syscalls", "sys_exit_fork", t.objs.TpExitFork, true},
+			tpSpec{"syscalls", "sys_exit_vfork", t.objs.TpExitVfork, true},
 			tpSpec{"sched", "sched_process_fork", t.objs.TpSchedProcessFork, true},
 			tpSpec{"sched", "sched_process_exit", t.objs.TpSchedProcessExit, true},
 		)
@@ -348,11 +356,11 @@ func (t *Tracer) WatchAgentByName(ctx context.Context, agentName string) bool {
 	return foundInitially
 }
 
-// FindPIDsByAgentName 按 Agent 名称（如 claude、codex、agy、dsh）匹配运行中的进程。
+// FindPIDsByAgentName 按 Agent 名称（支持逗号分隔多个名称与内置别名，如 claude,codex,agy,gemini）匹配运行中的进程。
 // 自动排除当前追踪器自身及其父进程（如 sudo）。
-func FindPIDsByAgentName(agentName string) []uint32 {
-	target := strings.ToLower(strings.TrimSpace(agentName))
-	if target == "" {
+func FindPIDsByAgentName(agentNames string) []uint32 {
+	targets := expandAgentTargets(agentNames)
+	if len(targets) == 0 {
 		return nil
 	}
 
@@ -377,68 +385,11 @@ func FindPIDsByAgentName(agentName string) []uint32 {
 		if pid == selfPID || pid == parentPID {
 			continue
 		}
-		if processMatchesAgent(pid, target) {
+		if processMatchesTargets(pid, targets) {
 			matched = append(matched, pid)
 		}
 	}
 	return matched
-}
-
-func processMatchesAgent(pid uint32, targetLower string) bool {
-	// 1. 检查 /proc/<pid>/comm
-	if commBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); err == nil {
-		comm := strings.ToLower(strings.TrimSpace(string(commBytes)))
-		if comm == targetLower {
-			return true
-		}
-	}
-
-	// 2. 检查 /proc/<pid>/cmdline（兼容 node/python/bun 等脚本启动的 Agent）
-	cmdlineBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid))
-	if err != nil || len(cmdlineBytes) == 0 {
-		return false
-	}
-
-	rawArgs := bytes.Split(cmdlineBytes, []byte{0})
-	var args []string
-	for _, a := range rawArgs {
-		if len(a) > 0 {
-			args = append(args, string(a))
-		}
-	}
-	if len(args) == 0 {
-		return false
-	}
-
-	arg0Base := strings.ToLower(filepath.Base(args[0]))
-	if arg0Base == targetLower {
-		return true
-	}
-
-	// 如果 argv[0] 是常见脚本解释器，进一步检查首个非 flag 参数的 basename（如 node .../codex）
-	if isRuntimeInterpreter(arg0Base) {
-		for _, a := range args[1:] {
-			if strings.HasPrefix(a, "-") {
-				continue
-			}
-			base := strings.ToLower(filepath.Base(a))
-			baseNoExt := strings.TrimSuffix(base, filepath.Ext(base))
-			if base == targetLower || baseNoExt == targetLower {
-				return true
-			}
-			break
-		}
-	}
-
-	return false
-}
-
-func isRuntimeInterpreter(name string) bool {
-	switch name {
-	case "node", "nodejs", "bun", "deno", "python", "python3", "ruby", "perl", "sh", "bash", "zsh":
-		return true
-	}
-	return strings.HasPrefix(name, "python3.")
 }
 
 func readPPID(pid uint32) (uint32, bool) {

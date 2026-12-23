@@ -194,6 +194,46 @@ static __always_inline int handle_sys_exit(__s64 ret)
 
 /* ---- 进程树追踪 Tracepoints ---- */
 
+static __always_inline int handle_fork_exit(__s64 ret)
+{
+	if (ret <= 0) {
+		return 0;
+	}
+	__u32 parent_tgid = bpf_get_current_pid_tgid() >> 32;
+	__u8 *tracked = bpf_map_lookup_elem(&tracked_pids, &parent_tgid);
+	if (!tracked) {
+		return 0;
+	}
+	__u32 child_pid = (__u32)ret;
+	__u8 val = 1;
+	bpf_map_update_elem(&tracked_pids, &child_pid, &val, BPF_ANY);
+	return 0;
+}
+
+SEC("tracepoint/syscalls/sys_exit_clone")
+int tp_exit_clone(struct tp_sys_exit *ctx)
+{
+	return handle_fork_exit(ctx->ret);
+}
+
+SEC("tracepoint/syscalls/sys_exit_clone3")
+int tp_exit_clone3(struct tp_sys_exit *ctx)
+{
+	return handle_fork_exit(ctx->ret);
+}
+
+SEC("tracepoint/syscalls/sys_exit_fork")
+int tp_exit_fork(struct tp_sys_exit *ctx)
+{
+	return handle_fork_exit(ctx->ret);
+}
+
+SEC("tracepoint/syscalls/sys_exit_vfork")
+int tp_exit_vfork(struct tp_sys_exit *ctx)
+{
+	return handle_fork_exit(ctx->ret);
+}
+
 SEC("tracepoint/sched/sched_process_fork")
 int tp_sched_process_fork(struct tp_sched_process_fork *ctx)
 {
@@ -225,6 +265,39 @@ int tp_sched_process_exit(void *ctx)
 }
 
 /* ---- 文件创建 / 修改 ---- */
+
+SEC("tracepoint/syscalls/sys_enter_open")
+int tp_enter_open(struct tp_sys_enter *ctx)
+{
+	__u32 flags = (__u32)ctx->args[1];
+	if (!(flags & (O_CREAT | O_TRUNC | O_WRONLY | O_RDWR))) {
+		return 0;
+	}
+
+	__u32 ev_type = (flags & O_CREAT) ? EVT_FILE_CREATE : EVT_FILE_MODIFY;
+	return record_single_path(ev_type, AT_FDCWD,
+				  (const char *)ctx->args[0], flags);
+}
+
+SEC("tracepoint/syscalls/sys_exit_open")
+int tp_exit_open(struct tp_sys_exit *ctx)
+{
+	return handle_sys_exit(ctx->ret);
+}
+
+SEC("tracepoint/syscalls/sys_enter_creat")
+int tp_enter_creat(struct tp_sys_enter *ctx)
+{
+	return record_single_path(EVT_FILE_CREATE, AT_FDCWD,
+				  (const char *)ctx->args[0],
+				  O_CREAT | O_WRONLY | O_TRUNC);
+}
+
+SEC("tracepoint/syscalls/sys_exit_creat")
+int tp_exit_creat(struct tp_sys_exit *ctx)
+{
+	return handle_sys_exit(ctx->ret);
+}
 
 SEC("tracepoint/syscalls/sys_enter_openat")
 int tp_enter_openat(struct tp_sys_enter *ctx)

@@ -36,7 +36,7 @@ func main() {
 		live       bool
 	)
 
-	flag.StringVar(&agentName, "agent", "", "要追踪的 Agent 名称（例如 claude、codex、agy、dsh）")
+	flag.StringVar(&agentName, "agent", "", "要追踪的 Agent 名称（支持逗号分隔多个，例如 claude,codex,agy）")
 	flag.StringVar(&cgroupPath, "cgroup", "", "指定已有 cgroup v2 路径进行内核级隔离追踪（例如 /sys/fs/cgroup/my-agent.scope）")
 	flag.StringVar(&rootDir, "root", "", "限定追踪的工作区目录路径（未指定 --agent/--cgroup 且未通过 -- 启动命令时默认为当前目录）")
 	flag.StringVar(&ignoreFlag, "ignore", ".git,__pycache__,node_modules,*.swp", "逗号分隔的忽略路径/文件名模式")
