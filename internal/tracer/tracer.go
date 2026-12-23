@@ -37,8 +37,9 @@ type rawFSEvent struct {
 
 // filterConfig 对应 bpf/common.h 中的 struct filter_config。
 type filterConfig struct {
-	FilterByPID uint32
-	Reserved    uint32
+	FilterByPID    uint32
+	FilterByCgroup uint32
+	TargetCgroupID uint64
 }
 
 // RawEvent 是解码后传给上层处理的事件。
@@ -55,7 +56,8 @@ type RawEvent struct {
 
 type Config struct {
 	TargetPID       uint32 // >0 时追踪指定 PID 及其后代
-	EnablePIDFilter bool   // 为 true 时开启按 PID 过滤（适用于包装启动模式，先启动追踪再 AddPID）
+	EnablePIDFilter bool   // 为 true 时开启按 PID 过滤
+	TargetCgroupID  uint64 // >0 时优先开启 cgroup v2 零竞态过滤
 }
 
 type Tracer struct {
@@ -70,19 +72,20 @@ func Start(cfg Config) (*Tracer, error) {
 		return nil, fmt.Errorf("remove memlock rlimit: %w", err)
 	}
 
-	enableFilter := cfg.EnablePIDFilter || cfg.TargetPID > 0
+	useCgroup := cfg.TargetCgroupID > 0
+	enablePIDFilter := !useCgroup && (cfg.EnablePIDFilter || cfg.TargetPID > 0)
 
 	t := &Tracer{}
 	if err := loadFstraceObjects(&t.objs, nil); err != nil {
 		return nil, fmt.Errorf("load eBPF objects: %w", err)
 	}
 
-	if err := t.configureFilter(cfg.TargetPID, enableFilter); err != nil {
+	if err := t.configureFilter(cfg.TargetPID, enablePIDFilter, cfg.TargetCgroupID); err != nil {
 		t.Close()
 		return nil, err
 	}
 
-	if err := t.attachTracepoints(enableFilter); err != nil {
+	if err := t.attachTracepoints(enablePIDFilter); err != nil {
 		t.Close()
 		return nil, err
 	}
@@ -112,17 +115,20 @@ func (t *Tracer) AddPID(pid uint32) error {
 	return nil
 }
 
-func (t *Tracer) configureFilter(targetPID uint32, enableFilter bool) error {
+func (t *Tracer) configureFilter(targetPID uint32, enablePIDFilter bool, targetCgroupID uint64) error {
 	var key uint32 = 0
 	var cfg filterConfig
-	if enableFilter {
+	if targetCgroupID > 0 {
+		cfg.FilterByCgroup = 1
+		cfg.TargetCgroupID = targetCgroupID
+	} else if enablePIDFilter {
 		cfg.FilterByPID = 1
 	}
 	if err := t.objs.ConfigMap.Put(key, cfg); err != nil {
 		return fmt.Errorf("update config_map: %w", err)
 	}
 
-	if targetPID > 0 {
+	if targetCgroupID == 0 && targetPID > 0 {
 		if err := t.AddPID(targetPID); err != nil {
 			return err
 		}

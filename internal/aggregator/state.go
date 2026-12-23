@@ -28,7 +28,7 @@ func (a *Aggregator) Record(ev model.TraceEvent) {
 }
 
 // BuildReport 生成按时间戳升序排列的完整报告。
-func (a *Aggregator) BuildReport(agent, rootDir string, startTime, endTime time.Time) model.Report {
+func (a *Aggregator) BuildReport(agent, rootDir string, cgroupV2 bool, startTime, endTime time.Time) model.Report {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -43,6 +43,7 @@ func (a *Aggregator) BuildReport(agent, rootDir string, startTime, endTime time.
 		Metadata: model.ReportMetadata{
 			Tool:        "agent-fstrace",
 			Agent:       agent,
+			CgroupV2:    cgroupV2,
 			StartTime:   startTime,
 			EndTime:     endTime,
 			DurationMs:  endTime.Sub(startTime).Milliseconds(),

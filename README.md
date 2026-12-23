@@ -17,6 +17,8 @@
   - 重命名 / 移动（`rename`，覆盖编辑器与 Agent 常见的“先写临时文件再覆盖”的原子写入模式）
   - 结合启动时工作区初始快照，准确区分 `openat(O_CREAT)` 究竟是新建文件还是修改已有文件。
 - **不依赖内核 BTF**：内核层采用稳定的 Syscall Tracepoints（`sys_enter_*` + `sys_exit_*` 配对并校验 `ret >= 0`，仅记录成功操作）与 `BPF_MAP_TYPE_RINGBUF`，无需 `/sys/kernel/btf/vmlinux`，兼容大多数 Linux >= 5.8 内核。
+- **cgroup v2 零竞态追踪**：包装启动模式（`-- <cmd>`）自动创建临时 cgroup v2 并通过 `CLONE_INTO_CGROUP` 启动目标进程，内核通过 `bpf_get_current_cgroup_id()` 实现 O(1) 隔离追踪，100% 覆盖全部后代子进程；亦支持 `--cgroup <路径>` 直接追踪已有 cgroup v2。
+- **文件修改行数统计**：启动时建立工作区轻量基线快照，退出时自动计算并展示每个受影响文件的 `+新增 / -删除` 行数（可通过 `--diff-stat=false` 关闭），并同步写入 JSON 报告的 `file_stats`。
 - **按需保存 JSON 报告**：默认不落盘；需要留档审计时指定 `--save-json` 即可导出（支持 `-o` 自定义路径或自动按时间戳命名）。
 - **作用域与噪音过滤**：支持 `--root` 限定工作目录，默认忽略 `.git`、`__pycache__`、`node_modules`、`*.swp` 等高频噪音路径。
 
@@ -124,7 +126,9 @@ sudo ./bin/agent-fstrace --root /path/to/workspace
 | 参数 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `--agent <name>` | `""` | 要追踪的 Agent 名称（如 `claude`、`codex`、`agy`、`dsh`） |
-| `--root <dir>` | `""` (未指定 `--agent` 时为 `.`) | 限定追踪的工作区目录路径 |
+| `--cgroup <path>` | `""` | 指定已有 cgroup v2 路径进行内核级隔离追踪 |
+| `--root <dir>` | `""` (未指定 `--agent`/`--cgroup` 时为 `.`) | 限定追踪的工作区目录路径 |
+| `--diff-stat` | `true` | 退出时统计每个受影响文件的修改行数（`+新增 / -删除行`） |
 | `--save-json` | `false` | 本次运行是否将报告保存为 JSON 文件（默认不保存） |
 | `-o`, `--output <path>` | 自动按时间命名 | JSON 报告保存路径（配合 `--save-json` 使用） |
 | `--ignore <patterns>` | `.git,__pycache__,node_modules,*.swp` | 逗号分隔的忽略路径/文件名模式 |

@@ -72,11 +72,17 @@ struct {
 
 /* ---- 内部辅助函数 ---- */
 
-static __always_inline int should_trace_pid(__u32 tgid)
+static __always_inline int should_trace(__u32 tgid)
 {
 	__u32 key = 0;
 	struct filter_config *cfg = bpf_map_lookup_elem(&config_map, &key);
-	if (!cfg || cfg->filter_by_pid == 0) {
+	if (!cfg) {
+		return 1;
+	}
+	if (cfg->filter_by_cgroup != 0) {
+		return bpf_get_current_cgroup_id() == cfg->target_cgroup_id;
+	}
+	if (cfg->filter_by_pid == 0) {
 		return 1;
 	}
 	__u8 *tracked = bpf_map_lookup_elem(&tracked_pids, &tgid);
@@ -105,7 +111,7 @@ static __always_inline int record_single_path(__u32 event_type, __s32 dirfd,
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	__u32 tgid = pid_tgid >> 32;
 
-	if (!should_trace_pid(tgid)) {
+	if (!should_trace(tgid)) {
 		return 0;
 	}
 
@@ -132,7 +138,7 @@ static __always_inline int record_rename(__s32 old_dfd, const char *old_path,
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	__u32 tgid = pid_tgid >> 32;
 
-	if (!should_trace_pid(tgid)) {
+	if (!should_trace(tgid)) {
 		return 0;
 	}
 

@@ -40,11 +40,14 @@ func PrintEvent(w io.Writer, ev model.TraceEvent) {
 	)
 }
 
-// PrintSummary 在追踪结束时按时间戳顺序输出全部变更记录与会话信息。
+// PrintSummary 在追踪结束时按时间戳顺序输出全部变更记录与文件修改行数统计。
 func PrintSummary(w io.Writer, rep model.Report) {
 	fmt.Fprintf(w, "\n%s================ Agent 变更记录 ================%s\n", colorBold, colorReset)
 	if rep.Metadata.Agent != "" {
 		fmt.Fprintf(w, "追踪目标: %s\n", rep.Metadata.Agent)
+	}
+	if rep.Metadata.CgroupV2 {
+		fmt.Fprintf(w, "隔离模式: cgroup v2\n")
 	}
 	fmt.Fprintf(w, "时间范围: %s ~ %s (耗时 %dms, 共 %d 条记录)\n",
 		rep.Metadata.StartTime.Format(timeFormat),
@@ -64,7 +67,42 @@ func PrintSummary(w io.Writer, rep model.Report) {
 			PrintEvent(w, ev)
 		}
 	}
+
+	if len(rep.FileStats) > 0 {
+		fmt.Fprintf(w, "\n%s文件修改行数统计 (共 %s+%d%s / %s-%d%s 行):%s\n",
+			colorBold,
+			colorGreen, rep.Metadata.TotalLinesAdded, colorReset+colorBold,
+			colorRed, rep.Metadata.TotalLinesDeleted, colorReset+colorBold,
+			colorReset,
+		)
+		for _, st := range rep.FileStats {
+			tag, tagColor := formatStatStatus(st.Status)
+			if st.Binary {
+				fmt.Fprintf(w, "  %s%-6s%s  %s  %s(binary)%s\n",
+					tagColor, tag, colorReset, st.Path, colorGray, colorReset)
+				continue
+			}
+			fmt.Fprintf(w, "  %s%-6s%s  %-50s  %s+%d%s  %s-%d%s\n",
+				tagColor, tag, colorReset,
+				st.Path,
+				colorGreen, st.LinesAdded, colorReset,
+				colorRed, st.LinesDeleted, colorReset,
+			)
+		}
+	}
+
 	fmt.Fprintf(w, "%s================================================%s\n", colorBold, colorReset)
+}
+
+func formatStatStatus(status string) (string, string) {
+	switch status {
+	case "added":
+		return "[+NEW]", colorGreen
+	case "deleted":
+		return "[-DEL]", colorRed
+	default:
+		return "[~MOD]", colorYellow
+	}
 }
 
 func formatTag(t model.EventType) (string, string) {

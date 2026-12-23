@@ -131,6 +131,11 @@ func (r *Resolver) InScope(path string) bool {
 	return !r.isIgnored(clean)
 }
 
+// IsIgnored 判断路径是否命中 --ignore 忽略规则。
+func (r *Resolver) IsIgnored(path string) bool {
+	return r.isIgnored(filepath.Clean(path))
+}
+
 func (r *Resolver) isIgnored(path string) bool {
 	rel := path
 	if r.rootDir != "" {

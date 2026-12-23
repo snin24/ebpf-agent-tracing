@@ -38,8 +38,9 @@ enum event_type {
 };
 
 struct filter_config {
-	__u32 filter_by_pid; /* 0 = 追踪所有进程(配合 --root), 1 = 仅追踪 tracked_pids 进程树 */
-	__u32 reserved;
+	__u32 filter_by_pid;    /* 1 = 仅追踪 tracked_pids 集合 */
+	__u32 filter_by_cgroup; /* 1 = 仅追踪 target_cgroup_id (cgroup v2，优先级高于 pid) */
+	__u64 target_cgroup_id; /* 目标 cgroup v2 的 inode ID */
 };
 
 struct op_ctx {
