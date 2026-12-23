@@ -158,40 +158,55 @@ sudo ./bin/agent-fstrace --root /path/to/workspace
 
 ## JSON 报告格式示例
 
-当开启 `--save-json` 时，导出的报告包含会话元信息 `metadata` 与**按时间戳升序排列**的 `events` 数组：
+当开启 `--save-json` 时，导出的报告包含会话元信息 `metadata`、**按时间戳升序排列**的 `events` 数组（每条事件精确标注作出修改的 `agent`），以及 `file_stats`（每个文件的修改行数与涉及的 Agent）：
 
 ```json
 {
   "metadata": {
     "tool": "agent-fstrace",
-    "agent": "agy",
-    "start_time": "2026-12-20T15:40:00.123456+08:00",
-    "end_time": "2026-12-20T15:42:10.654321+08:00",
-    "duration_ms": 130531,
+    "agent": "codex,claude",
+    "start_time": "2026-12-23T16:10:00.123456+08:00",
+    "end_time": "2026-12-23T16:11:10.654321+08:00",
+    "duration_ms": 70531,
     "root_dir": "/home/snin/my-project",
-    "total_events": 4
+    "total_events": 3,
+    "total_lines_added": 12,
+    "total_lines_deleted": 3
   },
   "events": [
     {
-      "timestamp": "2026-12-20T15:40:10.000123+08:00",
+      "timestamp": "2026-12-23T16:10:10.000123+08:00",
+      "agent": "codex",
       "type": "dir_create",
       "path": "/home/snin/my-project/sub"
     },
     {
-      "timestamp": "2026-12-20T15:40:12.100456+08:00",
+      "timestamp": "2026-12-23T16:10:12.100456+08:00",
+      "agent": "codex",
       "type": "file_create",
       "path": "/home/snin/my-project/sub/new.txt"
     },
     {
-      "timestamp": "2026-12-20T15:41:00.800789+08:00",
-      "type": "rename",
-      "path": "/home/snin/my-project/.existing.tmp",
-      "new_path": "/home/snin/my-project/existing.txt"
+      "timestamp": "2026-12-23T16:10:45.800789+08:00",
+      "agent": "claude",
+      "type": "file_modify",
+      "path": "/home/snin/my-project/README.md"
+    }
+  ],
+  "file_stats": [
+    {
+      "path": "/home/snin/my-project/sub/new.txt",
+      "status": "added",
+      "agents": ["codex"],
+      "lines_added": 8,
+      "lines_deleted": 0
     },
     {
-      "timestamp": "2026-12-20T15:41:05.200000+08:00",
-      "type": "file_delete",
-      "path": "/home/snin/my-project/old.txt"
+      "path": "/home/snin/my-project/README.md",
+      "status": "modified",
+      "agents": ["claude"],
+      "lines_added": 4,
+      "lines_deleted": 3
     }
   ]
 }

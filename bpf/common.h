@@ -48,6 +48,8 @@ struct op_ctx {
 	__s32 dirfd;
 	__s32 new_dirfd;
 	__u32 flags;
+	__u32 agent_id;
+	__u32 reserved;
 	char  path[MAX_PATH_LEN];
 	char  new_path[MAX_PATH_LEN];
 };
@@ -64,6 +66,8 @@ struct fs_event {
 	__s32 new_dirfd;
 	__u32 flags;
 	__s32 ret;
+	__u32 agent_id;
+	__u32 reserved;
 	char  path[MAX_PATH_LEN];
 	char  new_path[MAX_PATH_LEN];
 };

@@ -94,6 +94,60 @@ var builtinAgentProfiles = []agentProfile{
 	},
 }
 
+// agentSpec 表示单个待追踪的 Agent 及其对应的内核 agentID 与匹配 token。
+type agentSpec struct {
+	id     uint8
+	label  string
+	tokens []string
+}
+
+// parseAgentSpecs 将逗号分隔的 Agent 名称列表解析为带唯一 agentID (1..255) 的规格表。
+func parseAgentSpecs(agentNames string) []agentSpec {
+	var specs []agentSpec
+	seenLabel := make(map[string]bool)
+	var nextID uint8 = 1
+
+	for _, raw := range strings.Split(agentNames, ",") {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+
+		label := name
+		tokens := []string{name}
+		for _, p := range builtinAgentProfiles {
+			matched := false
+			for _, alias := range p.aliases {
+				if alias == name {
+					label = p.canonical
+					tokens = p.tokens
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+
+		if seenLabel[label] {
+			continue
+		}
+		seenLabel[label] = true
+
+		if nextID == 0 {
+			break // 最多支持 255 个并发 Agent ID
+		}
+		specs = append(specs, agentSpec{
+			id:     nextID,
+			label:  label,
+			tokens: tokens,
+		})
+		nextID++
+	}
+	return specs
+}
+
 // expandAgentTargets 将用户输入的逗号分隔 Agent 名称展开为底层匹配 token 列表。
 // 对内置主流 Agent 自动展开已知别名与包名特征；未知名称保留原值按通用规则匹配。
 func expandAgentTargets(agentNames string) []string {

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cilium/ebpf"
@@ -30,6 +31,8 @@ type rawFSEvent struct {
 	NewDirFD    int32
 	Flags       uint32
 	Ret         int32
+	AgentID     uint32
+	Reserved    uint32
 	Path        [maxPathLen]byte
 	NewPath     [maxPathLen]byte
 }
@@ -45,6 +48,7 @@ type filterConfig struct {
 type RawEvent struct {
 	TimestampNs uint64
 	PID         uint32
+	Agent       string
 	Type        model.EventType
 	DirFD       int32
 	NewDirFD    int32
@@ -60,9 +64,11 @@ type Config struct {
 }
 
 type Tracer struct {
-	objs   fstraceObjects
-	links  []link.Link
-	reader *ringbuf.Reader
+	objs       fstraceObjects
+	links      []link.Link
+	reader     *ringbuf.Reader
+	mu         sync.RWMutex
+	agentNames map[uint8]string
 }
 
 // Start 加载 eBPF 程序、初始化过滤 Map 并挂载所有 Tracepoints。
@@ -74,7 +80,9 @@ func Start(cfg Config) (*Tracer, error) {
 	useCgroup := cfg.TargetCgroupID > 0
 	enablePIDFilter := !useCgroup && (cfg.EnablePIDFilter || cfg.TargetPID > 0)
 
-	t := &Tracer{}
+	t := &Tracer{
+		agentNames: make(map[uint8]string),
+	}
 	if err := loadFstraceObjects(&t.objs, nil); err != nil {
 		return nil, fmt.Errorf("load eBPF objects: %w", err)
 	}
@@ -230,6 +238,7 @@ func (t *Tracer) Run(ctx context.Context, handler func(RawEvent)) error {
 		handler(RawEvent{
 			TimestampNs: raw.TimestampNs,
 			PID:         raw.PID,
+			Agent:       t.lookupAgentName(uint8(raw.AgentID)),
 			Type:        evType,
 			DirFD:       raw.DirFD,
 			NewDirFD:    raw.NewDirFD,
@@ -316,21 +325,36 @@ func collectProcessTree(rootPID uint32) []uint32 {
 	return result
 }
 
-// WatchAgentByName 立即查找并持续发现指定名称的 Agent 进程，自动加入内核追踪。
+func (t *Tracer) lookupAgentName(id uint8) string {
+	if id == 0 {
+		return ""
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.agentNames[id]
+}
+
+// WatchAgentByName 立即查找并持续发现指定名称的 Agent 进程，按不同 Agent 分配独立 agentID 写入内核追踪。
 // 返回首次扫描时是否已找到运行中的 Agent。
-func (t *Tracer) WatchAgentByName(ctx context.Context, agentName string) bool {
-	seen := make(map[uint32]bool)
+func (t *Tracer) WatchAgentByName(ctx context.Context, agentNames string) bool {
+	specs := parseAgentSpecs(agentNames)
+	t.mu.Lock()
+	for _, s := range specs {
+		t.agentNames[s.id] = s.label
+	}
+	t.mu.Unlock()
+
+	seen := make(map[uint32]uint8)
 	scan := func() int {
-		roots := FindPIDsByAgentName(agentName)
+		matches := findPIDAgentsBySpecs(specs)
 		added := 0
-		var val uint8 = 1
-		for _, root := range roots {
-			for _, pid := range collectProcessTree(root) {
-				if seen[pid] {
+		for pid, agentID := range matches {
+			for _, descPID := range collectProcessTree(pid) {
+				if seen[descPID] == agentID {
 					continue
 				}
-				if err := t.objs.TrackedPids.Put(pid, val); err == nil {
-					seen[pid] = true
+				if err := t.objs.TrackedPids.Put(descPID, agentID); err == nil {
+					seen[descPID] = agentID
 					added++
 				}
 			}
@@ -354,6 +378,42 @@ func (t *Tracer) WatchAgentByName(ctx context.Context, agentName string) bool {
 	}()
 
 	return foundInitially
+}
+
+func findPIDAgentsBySpecs(specs []agentSpec) map[uint32]uint8 {
+	result := make(map[uint32]uint8)
+	if len(specs) == 0 {
+		return result
+	}
+
+	selfPID := uint32(os.Getpid())
+	parentPID := uint32(os.Getppid())
+
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return result
+	}
+
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		pid64, err := strconv.ParseUint(e.Name(), 10, 32)
+		if err != nil {
+			continue
+		}
+		pid := uint32(pid64)
+		if pid == selfPID || pid == parentPID {
+			continue
+		}
+		for _, spec := range specs {
+			if processMatchesTargets(pid, spec.tokens) {
+				result[pid] = spec.id
+				break
+			}
+		}
+	}
+	return result
 }
 
 // FindPIDsByAgentName 按 Agent 名称（支持逗号分隔多个名称与内置别名，如 claude,codex,agy,gemini）匹配运行中的进程。

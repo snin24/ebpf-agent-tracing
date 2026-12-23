@@ -19,22 +19,28 @@ const (
 
 const timeFormat = "2006-01-02 15:04:05.000"
 
-// PrintEvent 在终端输出单条变更记录（不展示 PID）。
+// PrintEvent 在终端输出单条变更记录（不展示 PID，若有 Agent 归因则展示 Agent 名）。
 func PrintEvent(w io.Writer, ev model.TraceEvent) {
 	ts := ev.Timestamp.Format(timeFormat)
 	tag, color := formatTag(ev.Type)
+	agentPrefix := ""
+	if ev.Agent != "" {
+		agentPrefix = fmt.Sprintf("%s[%-7s]%s  ", colorCyan, ev.Agent, colorReset)
+	}
 
 	if ev.Type == model.EventRename {
-		fmt.Fprintf(w, "%s%s%s  %s%-8s%s  %s -> %s\n",
+		fmt.Fprintf(w, "%s%s%s  %s%s%-8s%s  %s -> %s\n",
 			colorGray, ts, colorReset,
+			agentPrefix,
 			color, tag, colorReset,
 			ev.Path, ev.NewPath,
 		)
 		return
 	}
 
-	fmt.Fprintf(w, "%s%s%s  %s%-8s%s  %s\n",
+	fmt.Fprintf(w, "%s%s%s  %s%s%-8s%s  %s\n",
 		colorGray, ts, colorReset,
+		agentPrefix,
 		color, tag, colorReset,
 		ev.Path,
 	)

@@ -201,8 +201,14 @@ func main() {
 				return
 			}
 
+			evAgent := raw.Agent
+			if evAgent == "" && wrapMode {
+				evAgent = wrappedArgs[0]
+			}
+
 			ev := model.TraceEvent{
 				Timestamp: bootTime.Add(time.Duration(raw.TimestampNs)),
+				Agent:     evAgent,
 				Type:      refinedType,
 				Path:      path,
 				NewPath:   newPath,

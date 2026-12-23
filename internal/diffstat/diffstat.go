@@ -70,10 +70,13 @@ func (s *Snapshot) Compute(events []model.TraceEvent) ([]model.FileLineStat, int
 		return nil, 0, 0
 	}
 
-	// 按首次变更时间收集所有涉及的文件路径
+	// 按首次变更时间收集所有涉及的文件路径及其对应的 Agent 列表
 	seen := make(map[string]bool)
 	var orderedPaths []string
-	addPath := func(p string) {
+	pathAgents := make(map[string][]string)
+	pathAgentSeen := make(map[string]map[string]bool)
+
+	addPath := func(p, agent string) {
 		if p == "" {
 			return
 		}
@@ -82,15 +85,24 @@ func (s *Snapshot) Compute(events []model.TraceEvent) ([]model.FileLineStat, int
 			seen[clean] = true
 			orderedPaths = append(orderedPaths, clean)
 		}
+		if agent != "" {
+			if pathAgentSeen[clean] == nil {
+				pathAgentSeen[clean] = make(map[string]bool)
+			}
+			if !pathAgentSeen[clean][agent] {
+				pathAgentSeen[clean][agent] = true
+				pathAgents[clean] = append(pathAgents[clean], agent)
+			}
+		}
 	}
 
 	for _, ev := range events {
 		switch ev.Type {
 		case model.EventFileCreate, model.EventFileModify, model.EventFileDelete:
-			addPath(ev.Path)
+			addPath(ev.Path, ev.Agent)
 		case model.EventRename:
-			addPath(ev.Path)
-			addPath(ev.NewPath)
+			addPath(ev.Path, ev.Agent)
+			addPath(ev.NewPath, ev.Agent)
 		}
 	}
 
@@ -113,7 +125,7 @@ func (s *Snapshot) Compute(events []model.TraceEvent) ([]model.FileLineStat, int
 
 		case !existedBefore && existsNow:
 			if info.Size() > maxSnapshotFileSize {
-				stats = append(stats, model.FileLineStat{Path: path, Status: "added", Binary: true})
+				stats = append(stats, model.FileLineStat{Path: path, Status: "added", Agents: pathAgents[path], Binary: true})
 				continue
 			}
 			newLines, isBin, ok := readFileLines(path)
@@ -121,33 +133,35 @@ func (s *Snapshot) Compute(events []model.TraceEvent) ([]model.FileLineStat, int
 				continue
 			}
 			if isBin {
-				stats = append(stats, model.FileLineStat{Path: path, Status: "added", Binary: true})
+				stats = append(stats, model.FileLineStat{Path: path, Status: "added", Agents: pathAgents[path], Binary: true})
 				continue
 			}
 			added := len(newLines)
 			stats = append(stats, model.FileLineStat{
 				Path:       path,
 				Status:     "added",
+				Agents:     pathAgents[path],
 				LinesAdded: added,
 			})
 			totalAdded += added
 
 		case existedBefore && !existsNow:
 			if hadBin {
-				stats = append(stats, model.FileLineStat{Path: path, Status: "deleted", Binary: true})
+				stats = append(stats, model.FileLineStat{Path: path, Status: "deleted", Agents: pathAgents[path], Binary: true})
 				continue
 			}
 			deleted := len(oldLines)
 			stats = append(stats, model.FileLineStat{
 				Path:         path,
 				Status:       "deleted",
+				Agents:       pathAgents[path],
 				LinesDeleted: deleted,
 			})
 			totalDeleted += deleted
 
 		default: // existedBefore && existsNow
 			if hadBin || info.Size() > maxSnapshotFileSize {
-				stats = append(stats, model.FileLineStat{Path: path, Status: "modified", Binary: true})
+				stats = append(stats, model.FileLineStat{Path: path, Status: "modified", Agents: pathAgents[path], Binary: true})
 				continue
 			}
 			newLines, isBin, ok := readFileLines(path)
@@ -155,7 +169,7 @@ func (s *Snapshot) Compute(events []model.TraceEvent) ([]model.FileLineStat, int
 				continue
 			}
 			if isBin {
-				stats = append(stats, model.FileLineStat{Path: path, Status: "modified", Binary: true})
+				stats = append(stats, model.FileLineStat{Path: path, Status: "modified", Agents: pathAgents[path], Binary: true})
 				continue
 			}
 			added, deleted := ComputeLineDiff(oldLines, newLines)
@@ -165,6 +179,7 @@ func (s *Snapshot) Compute(events []model.TraceEvent) ([]model.FileLineStat, int
 			stats = append(stats, model.FileLineStat{
 				Path:         path,
 				Status:       "modified",
+				Agents:       pathAgents[path],
 				LinesAdded:   added,
 				LinesDeleted: deleted,
 			})

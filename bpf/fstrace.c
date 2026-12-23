@@ -72,21 +72,25 @@ struct {
 
 /* ---- 内部辅助函数 ---- */
 
-static __always_inline int should_trace(__u32 tgid)
+/* 返回值：0 表示不追踪；>0 表示允许追踪（1..255 为对应 agent_id，0xFFFFFFFF 表示通用放行无特定 agent_id） */
+static __always_inline __u32 match_trace_agent(__u32 tgid)
 {
 	__u32 key = 0;
 	struct filter_config *cfg = bpf_map_lookup_elem(&config_map, &key);
 	if (!cfg) {
-		return 1;
+		return 0xFFFFFFFF;
 	}
 	if (cfg->filter_by_cgroup != 0) {
-		return bpf_get_current_cgroup_id() == cfg->target_cgroup_id;
+		return (bpf_get_current_cgroup_id() == cfg->target_cgroup_id) ? 0xFFFFFFFF : 0;
 	}
 	if (cfg->filter_by_pid == 0) {
-		return 1;
+		return 0xFFFFFFFF;
 	}
-	__u8 *tracked = bpf_map_lookup_elem(&tracked_pids, &tgid);
-	return tracked != 0;
+	__u8 *agent_id = bpf_map_lookup_elem(&tracked_pids, &tgid);
+	if (!agent_id || *agent_id == 0) {
+		return 0;
+	}
+	return (__u32)(*agent_id);
 }
 
 static __always_inline struct op_ctx *get_scratch_ctx(void)
@@ -100,6 +104,8 @@ static __always_inline struct op_ctx *get_scratch_ctx(void)
 	ctx->dirfd = AT_FDCWD;
 	ctx->new_dirfd = AT_FDCWD;
 	ctx->flags = 0;
+	ctx->agent_id = 0;
+	ctx->reserved = 0;
 	ctx->path[0] = '\0';
 	ctx->new_path[0] = '\0';
 	return ctx;
@@ -111,7 +117,8 @@ static __always_inline int record_single_path(__u32 event_type, __s32 dirfd,
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	__u32 tgid = pid_tgid >> 32;
 
-	if (!should_trace(tgid)) {
+	__u32 agent_id = match_trace_agent(tgid);
+	if (agent_id == 0) {
 		return 0;
 	}
 
@@ -123,6 +130,7 @@ static __always_inline int record_single_path(__u32 event_type, __s32 dirfd,
 	op->event_type = event_type;
 	op->dirfd = dirfd;
 	op->flags = flags;
+	op->agent_id = (agent_id == 0xFFFFFFFF) ? 0 : agent_id;
 
 	if (bpf_probe_read_user_str(op->path, sizeof(op->path), user_path) <= 0) {
 		return 0;
@@ -138,7 +146,8 @@ static __always_inline int record_rename(__s32 old_dfd, const char *old_path,
 	__u64 pid_tgid = bpf_get_current_pid_tgid();
 	__u32 tgid = pid_tgid >> 32;
 
-	if (!should_trace(tgid)) {
+	__u32 agent_id = match_trace_agent(tgid);
+	if (agent_id == 0) {
 		return 0;
 	}
 
@@ -151,6 +160,7 @@ static __always_inline int record_rename(__s32 old_dfd, const char *old_path,
 	op->dirfd = old_dfd;
 	op->new_dirfd = new_dfd;
 	op->flags = flags;
+	op->agent_id = (agent_id == 0xFFFFFFFF) ? 0 : agent_id;
 
 	if (bpf_probe_read_user_str(op->path, sizeof(op->path), old_path) <= 0) {
 		return 0;
@@ -182,6 +192,8 @@ static __always_inline int handle_sys_exit(__s64 ret)
 			ev->new_dirfd = op->new_dirfd;
 			ev->flags = op->flags;
 			ev->ret = (__s32)ret;
+			ev->agent_id = op->agent_id;
+			ev->reserved = 0;
 			__builtin_memcpy(ev->path, op->path, sizeof(ev->path));
 			__builtin_memcpy(ev->new_path, op->new_path, sizeof(ev->new_path));
 			bpf_ringbuf_submit(ev, 0);
@@ -200,12 +212,12 @@ static __always_inline int handle_fork_exit(__s64 ret)
 		return 0;
 	}
 	__u32 parent_tgid = bpf_get_current_pid_tgid() >> 32;
-	__u8 *tracked = bpf_map_lookup_elem(&tracked_pids, &parent_tgid);
-	if (!tracked) {
+	__u8 *agent_id = bpf_map_lookup_elem(&tracked_pids, &parent_tgid);
+	if (!agent_id || *agent_id == 0) {
 		return 0;
 	}
 	__u32 child_pid = (__u32)ret;
-	__u8 val = 1;
+	__u8 val = *agent_id;
 	bpf_map_update_elem(&tracked_pids, &child_pid, &val, BPF_ANY);
 	return 0;
 }
@@ -238,13 +250,13 @@ SEC("tracepoint/sched/sched_process_fork")
 int tp_sched_process_fork(struct tp_sched_process_fork *ctx)
 {
 	__u32 parent_tgid = bpf_get_current_pid_tgid() >> 32;
-	__u8 *tracked = bpf_map_lookup_elem(&tracked_pids, &parent_tgid);
-	if (!tracked) {
+	__u8 *agent_id = bpf_map_lookup_elem(&tracked_pids, &parent_tgid);
+	if (!agent_id || *agent_id == 0) {
 		return 0;
 	}
 
 	__u32 child_pid = (__u32)ctx->child_pid;
-	__u8 val = 1;
+	__u8 val = *agent_id;
 	bpf_map_update_elem(&tracked_pids, &child_pid, &val, BPF_ANY);
 	return 0;
 }
